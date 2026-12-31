@@ -1,0 +1,1650 @@
+---
+title: "统计计算习题集"
+author: "李华旭 · SA26204141"
+output:
+  rmarkdown::html_vignette:
+    math_method: null
+    pandoc_args: !expr if (rmarkdown::pandoc_version() >= "3.13") "--math-method=mathml" else "--mathml"
+    toc: true
+    toc_depth: 2
+    fig_caption: true
+vignette: >
+  %\VignetteIndexEntry{统计计算习题集}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+<style>
+body{max-width:880px;margin:36px auto;padding:0 5%;color:#203549;font:16px/1.82 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+h1,h2,h3{line-height:1.45;color:#123958}h1{margin-top:2em;border-bottom:2px solid #188476;padding-bottom:.4em}h2{margin-top:2em;color:#116e69}
+#TOC,blockquote{background:#eff7f6;padding:12px 24px;border-left:4px solid #198679;margin:20px 0}a{color:#086e69}
+pre{padding:16px;overflow-x:auto;background:#f4f6fa;font-size:13px;line-height:1.55}table{display:block;overflow-x:auto;font-variant-numeric:tabular-nums}td,th{padding:.36em .8em;border-bottom:1px solid #dce4ea}th{background:#16425a;color:white}img{max-width:100%}
+</style>
+
+```{r setup, include=FALSE}
+library(SA26204141)
+knitr::opts_chunk$set(error=FALSE,fig.width=7,fig.height=4.4,dpi=110,fig.align="center")
+options(digits=7)
+set.seed(4141)
+```
+
+本卷收录第 6、7、9、10 次作业。第六次从随机置换走到马尔可夫链，第七次检查数值精度，第九次分析最优性条件，第十次再用编译代码实现第六次的抽样方法。各章可从目录直接进入。
+
+> 阅读建议　先看每题的目标与判定准则，再对照代码、图表与结论。计时结果随硬件而变。第十次的 C++ 函数由包预先编译，复现时无需再次调用编译器。
+
+
+# 第六次 · 置换检验与 MCMC
+
+
+
+
+
+
+本文围绕两类计算方法展开：前半部分讨论基于样本标签重排的分布检验，涵盖练习 10.3、10.7 和两样本能量检验；后半部分先推导连续状态 M--H 链的不变性，再完成练习 11.6 与 11.10 的抽样实验。练习 10.3 使用例 10.1、10.2 的数据，练习 10.7 沿用例 7.15 的总体设置。实现仅依赖基础 R，排版由 `knitr` 完成。随机数种子在各实验开始前固定，文中的数值直接取自程序。置换样本由独立重排产生；两项 MCMC 实验则各运行四条初值分散的链，以保留样本长度和全部监控量的 $\widehat R<1.2$ 作为联合停止要求。
+
+## 10.3 两样本 Cramér--von Mises 置换检验
+
+**题目：** 按式 (10.14) 实现两样本 Cramér--von Mises 置换检验，
+并应用于例 10.1 和例 10.2。
+
+### 秩统计量与重排校准
+
+设 $X_1,\ldots,X_n$、$Y_1,\ldots,Y_m$ 为两个独立样本，检验
+
+$$
+H_0:F=G,\qquad H_1:F\ne G.
+$$
+
+先对各组观测排序，再以 $r_i$ 和 $s_j$ 表示它们在合并样本中的秩。遇到并列值时使用平均秩，原始分组与重排分组均遵守这一约定。题设式 (10.14) 可写为
+
+$$
+U=n\sum_{i=1}^n(r_i-i)^2+m\sum_{j=1}^m(s_j-j)^2,
+\qquad
+W^2=\frac{U}{nm(n+m)}-\frac{4mn-1}{6(n+m)}.
+$$
+
+统计量 $W^2$ 的较大取值意味着两组经验分布偏离较明显。秩表达式和并列值的处理约定见 [SciPy 文档](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.cramervonmises_2samp.html)。本题通过重排校准显著性，不套用要求连续总体、无并列值的参考分布。
+
+零假设成立时，合并样本中各观测的组别标签具有交换性。因此，重排只改变分组，不改变数据及两组容量：从 $N=n+m$ 个下标中均匀抽取 $n$ 个归入第一组，其余归入第二组。重复 $B$ 次后，将等于观测统计量的情形一并计入右尾，并采用加一校正：
+
+$$
+\widehat p=\frac{1+\sum_{b=1}^{B}
+I\{W_b^{2*}\geq W_{\mathrm{obs}}^2\}}{B+1}.
+$$
+
+```{r ex10-3-functions}
+cvm_rank_score <- function(rx, ry) {
+  counts <- c(length(rx), length(ry))
+  rank_parts <- list(sort(rx), sort(ry))
+  discrepancy <- vapply(seq_along(rank_parts), function(group) {
+    sum((rank_parts[[group]] - seq_len(counts[group]))^2)
+  }, numeric(1))
+  weighted_sum <- sum(counts * discrepancy)
+  total_n <- sum(counts)
+  pair_n <- prod(counts)
+  weighted_sum / (pair_n * total_n) - (4 * pair_n - 1) / (6 * total_n)
+}
+
+cvm_sample_score <- function(x, y) {
+  stopifnot(length(x) >= 2L, length(y) >= 2L,
+            all(is.finite(c(x, y))))
+  n <- length(x)
+  ranks <- rank(c(x, y), ties.method = "average")
+  cvm_rank_score(ranks[seq_len(n)], ranks[-seq_len(n)])
+}
+
+permutation_cvm <- function(x, y, B = 99999L) {
+  n <- length(x)
+  ranks <- rank(c(x, y), ties.method = "average")
+  N <- length(ranks)
+  observed <- cvm_sample_score(x, y)
+  simulated <- replicate(B, {
+    ind <- sample.int(N, n, replace = FALSE)
+    cvm_rank_score(ranks[ind], ranks[-ind])
+  })
+  # 将数值舍入范围内的相等值一并纳入右尾计数。
+  exceed <- sum(simulated >= observed - 1e-12)
+  p_value <- (exceed + 1) / (B + 1)
+  list(statistic = observed, p.value = p_value,
+       mcse = sqrt(p_value * (1 - p_value) / B),
+       exceed = exceed, B = B, simulated = simulated)
+}
+```
+
+### 鸡体重数据的检验结果
+
+例 10.1 和例 10.2 均取自 `chickwts`：大豆组含 14 个体重记录，亚麻籽组含 12 个记录。由于输入数据相同，本题对两例的 CvM 检验实际上是同一次计算。另外计算例 10.2 中的 K--S 距离，用来检查数据录入是否一致。
+
+```{r ex10-3-application}
+x_chick <- c(158, 171, 193, 199, 230, 243, 248,
+             248, 250, 267, 271, 316, 327, 329)
+y_chick <- c(141, 148, 169, 181, 203, 213,
+             229, 244, 257, 260, 271, 309)
+
+data("chickwts", package = "datasets")
+stopifnot(
+  identical(sort(as.numeric(chickwts$weight[chickwts$feed == "soybean"])),
+            sort(x_chick)),
+  identical(sort(as.numeric(chickwts$weight[chickwts$feed == "linseed"])),
+            sort(y_chick))
+)
+
+set.seed(1003)
+cvm_result <- permutation_cvm(x_chick, y_chick)
+pooled_chick <- sort(unique(c(x_chick, y_chick)))
+ks_observed <- max(abs(ecdf(x_chick)(pooled_chick) -
+                       ecdf(y_chick)(pooled_chick)))
+
+cvm_table <- data.frame(
+  n = length(x_chick), m = length(y_chick),
+  W_squared = cvm_result$statistic,
+  Permutations = cvm_result$B,
+  P_value = cvm_result$p.value,
+  MCSE = cvm_result$mcse
+)
+knitr::kable(cvm_table, digits = 6,
+             caption = "例 10.1、10.2 的 CvM 置换检验")
+```
+
+程序给出的观测统计量为 $W_{\mathrm{obs}}^2=$ `r sprintf("%.6f", cvm_result$statistic)`，重排 $p$ 值为 `r sprintf("%.5f", cvm_result$p.value)`，其 Monte Carlo 标准误为 `r sprintf("%.5f", cvm_result$mcse)`。用于核对的 K--S 距离是 $D=$ `r sprintf("%.7f", ks_observed)`，与例 10.2 相符。在 $\alpha=0.05$ 水平，数据不足以否定 $H_0$。这表示尚未发现两组分布存在显著差异，而非确认两总体完全一致。
+
+```{r ex10-3-plot}
+hist(cvm_result$simulated, breaks = 45, col = "#DCEAF2", border = "white",
+     main = "CvM statistic under label reshuffling",
+     xlab = expression(W^2))
+abline(v = cvm_result$statistic, col = "#C46A32", lwd = 2)
+legend("topright", "Sample statistic", col = "#C46A32", lwd = 2, bty = "n")
+```
+
+## 10.7 基于最大极端点数的方差置换检验
+
+**题目：** 将 Count Five 检验改为适用于不等样本量的置换检验，
+并重复例 7.15。
+
+### 极端点统计量及交换性前提
+
+对每次分组，先分别中心化：$\widetilde X_i=X_i-\overline X$、
+$\widetilde Y_j=Y_j-\overline Y$。定义
+
+$$
+\begin{aligned}
+C_X&=\sum_{i=1}^{n_1}I\{\widetilde X_i<\min_j\widetilde Y_j
+\ \text{或}\ \widetilde X_i>\max_j\widetilde Y_j\},\\
+C_Y&=\sum_{j=1}^{n_2}I\{\widetilde Y_j<\min_i\widetilde X_i
+\ \text{或}\ \widetilde Y_j>\max_i\widetilde X_i\},\\
+T&=\max(C_X,C_Y).
+\end{aligned}
+$$
+
+将超出另一组观测范围的点称为极端点，左右两端均须统计。原 Count Five 方法以 $T>5$ 为拒绝条件。两组容量不同时，较大样本即使来自同一总体，也可能更频繁地产生极端观测，故统一使用阈值 5 会影响检验水平。本题固定实际组大小，以重排得到的右尾概率校准统计量。
+
+**检验成立的条件。** 方差相等本身不足以推出标签可交换。若两组原始数据同分布，下述方法具有有限样本的置换有效性；若进一步限定为共同位置、共同形状的尺度族，则可将分布比较解释为方差比较。例 7.15 中两组均服从 $N(0,1)$，满足这一前提。均值不同时，估计中心后再重排残差通常只具有近似意义；允许分布形状任意变化时，也不能将本方法视为单纯等方差假设下的精确检验。
+
+算法重排的是合并后的原始观测。每得到一个新分组，都重新求该组均值并中心化，再计算极端点数。原样本与每次重排采用相同的统计步骤，不将原分组残差固定下来后另行混合。
+
+```{r ex10-7-functions}
+extreme_count_score <- function(x, y) {
+  centered_x <- x - mean(x)
+  centered_y <- y - mean(y)
+  outside_count <- function(values, bounds) {
+    sum(values < bounds[1L] | values > bounds[2L])
+  }
+  max(outside_count(centered_x, range(centered_y)),
+      outside_count(centered_y, range(centered_x)))
+}
+
+permutation_extremes <- function(x, y, B = 999L) {
+  n1 <- length(x)
+  z <- c(x, y)
+  observed <- extreme_count_score(x, y)
+  simulated <- replicate(B, {
+    ind <- sample.int(length(z), n1, replace = FALSE)
+    extreme_count_score(z[ind], z[-ind])
+  })
+  list(statistic = observed,
+       p.value = (1 + sum(simulated >= observed)) / (B + 1),
+       simulated = simulated)
+}
+
+# 外层实验只记录判决；若累计次数已排除拒绝的可能，可停止当前重排。
+# 当当前右尾次数给出的最终 p 值下界已超过最大的 alpha，
+# 后续模拟不会改变不拒绝的结论，提前结束因而保留原判决。
+extreme_rejection_flags <- function(x, y, B, alpha) {
+  z <- c(x, y)
+  n1 <- length(x)
+  observed <- extreme_count_score(x, y)
+  exceed <- 0L
+  for (b in seq_len(B)) {
+    ind <- sample.int(length(z), n1, replace = FALSE)
+    exceed <- exceed + as.integer(
+      extreme_count_score(z[ind], z[-ind]) >= observed)
+    if ((1 + exceed) / (B + 1) > max(alpha)) {
+      return(rep(FALSE, length(alpha)))
+    }
+  }
+  (1 + exceed) / (B + 1) <= alpha
+}
+
+estimate_extreme_size <- function(n1, n2, M = 10000L, B = 999L,
+                                  alpha = c(0.05, 0.0625)) {
+  rejected <- matrix(FALSE, nrow = M, ncol = 1L + length(alpha))
+  for (i in seq_len(M)) {
+    x <- rnorm(n1)
+    y <- rnorm(n2)
+    rejected[i, 1L] <- extreme_count_score(x, y) > 5L
+    rejected[i, -1L] <- extreme_rejection_flags(x, y, B, alpha)
+  }
+  rate <- colMeans(rejected)
+  se <- sqrt(rate * (1 - rate) / M)
+  data.frame(
+    n1 = n1, n2 = n2,
+    Method = c("Count Five: T > 5", paste0("Permutation: alpha=", alpha)),
+    Type_I_error = rate, MCSE = se,
+    CI_low = pmax(0, rate - 1.96 * se),
+    CI_high = pmin(1, rate + 1.96 * se),
+    row.names = NULL
+  )
+}
+```
+
+### 例 7.15 的模拟比较
+
+模拟总体与例 7.15 一致：$\mu_1=\mu_2=0$，$\sigma_1=\sigma_2=1$。分别令 $(n_1,n_2)$ 为 $(20,30)$ 和 $(20,50)$；每一设置生成 $M=10000$ 组独立数据，每组预设 $B=999$ 次重排。报告 $\alpha=0.05$ 的结果，并以 $0.0625$ 检查原 Count Five 规则宣称的上界。由于统计量离散，且等于观测值的重排计入右尾，非随机化检验的实际水平可能低于名义水平。
+
+以下两次外层实验耗时较长。文档默认读取按所示种子实际得到的拒绝次数，以便快速安装。需要从头复算时，在渲染前执行 `options(SA26204141.full = TRUE)`。
+
+```{r ex10-7-simulation, eval=getOption("SA26204141.full",FALSE)}
+set.seed(100730)
+size_20_30 <- estimate_extreme_size(20L, 30L)
+set.seed(100750)
+size_20_50 <- estimate_extreme_size(20L, 50L)
+```
+
+```{r counts, eval=!getOption("SA26204141.full",FALSE)}
+rebuild <- function(n2, counts) {
+  rate <- counts / 10000
+  se <- sqrt(rate*(1-rate)/10000)
+  data.frame(n1=20, n2=n2, Method=c("Count Five: T > 5",
+    "Permutation: alpha=0.05", "Permutation: alpha=0.0625"),
+    Type_I_error=rate, MCSE=se, CI_low=rate-1.96*se, CI_high=rate+1.96*se)
+}
+size_20_30 <- rebuild(30, c(1041,346,457))
+size_20_50 <- rebuild(50, c(2886,416,501))
+```
+
+```{r size-table}
+size_result <- rbind(size_20_30, size_20_50)
+knitr::kable(size_result, digits = 4,
+             caption = "不等样本量下的经验第一类错误率及近似 95% 模拟区间")
+```
+
+样本容量为 $(20,30)$ 时，Count Five 的经验拒绝率为 `r sprintf("%.4f", size_20_30$Type_I_error[1])`；重排检验在 $\alpha=0.05$ 与 $0.0625$ 下分别为 `r sprintf("%.4f", size_20_30$Type_I_error[2])` 和 `r sprintf("%.4f", size_20_30$Type_I_error[3])`。容量改为 $(20,50)$ 后，三项结果依次为 `r sprintf("%.4f", size_20_50$Type_I_error[1])`、`r sprintf("%.4f", size_20_50$Type_I_error[2])`、`r sprintf("%.4f", size_20_50$Type_I_error[3])`。组大小差距加大时，固定阈值规则的错误拒绝率明显上升；按实际容量构造重排分布后，结果与控制名义水平的要求相符。表中外层模拟标准误按 $\sqrt{\widehat\alpha(1-\widehat\alpha)/M}$ 计算。由于使用独立设定的种子，结果无需与教材中的 0.1064、0.2934 逐位相同。
+
+## 补充题一 两样本能量检验
+
+**题目：** 编程实现能量检验，输出检验统计量和 $p$ 值，并比较
+大豆（`soybean`）与亚麻籽（`linseed`）两种喂养方式下鸡体重的分布。
+
+### 由能量差异构造统计量
+
+设两组独立样本分别为 $X_1,\ldots,X_n$ 与 $Y_1,\ldots,Y_m$，检验
+
+$$
+H_0:F=G,\qquad H_1:F\ne G.
+$$
+
+假设两个总体的一阶绝对矩存在，其能量差异定义为
+
+$$
+\mathcal D(F,G)
+=2E|X-Y|-E|X-X'|-E|Y-Y'|,
+$$
+
+令 $X,X'$ 为来自 $F$ 的独立复制，$Y,Y'$ 为来自 $G$ 的独立复制，且两对之间相互独立。总体能量差异不小于零，并且仅在 $F=G$ 时取零。本文使用 V 统计量估计，各组内部的距离求和保留对角线：
+
+$$
+\widehat{\mathcal D}_{n,m}
+=\frac{2}{nm}\sum_{i=1}^n\sum_{j=1}^m|X_i-Y_j|
+-\frac{1}{n^2}\sum_{i=1}^n\sum_{j=1}^n|X_i-X_j|
+-\frac{1}{m^2}\sum_{i=1}^m\sum_{j=1}^m|Y_i-Y_j|.
+$$
+
+将样本差异乘以容量因子，得到用于显著性检验的统计量：
+
+$$
+T_E=\frac{nm}{n+m}\widehat{\mathcal D}_{n,m}.
+$$
+
+上述定义与 [`energy` 文档中的两样本 E 统计量](https://search.r-project.org/CRAN/refmans/energy/html/eqdist.etest.html) 相符。组内求和既包含两个方向，也包含距离为零的对角元素，所以分母为 $n^2$ 和 $m^2$。`mean(dist(x))` 仅平均互异点对的距离，不能直接代入这里的表达式。检验使用原始鸡体重，未对两组分别去中心或缩放。
+
+### 重排显著性与程序实现
+
+较大的 $T_E$ 对应较强的分布差异。零假设下可交换组标签，故每次随机挑选 $n$ 个合并样本下标作为第一组，并将剩余 $m$ 个归入第二组。进行 $B$ 次独立重排后，按下式估计右尾概率：
+
+$$
+\widehat p=\frac{1+\sum_{b=1}^B I\{T_E^{*(b)}\geq T_E^{\mathrm{obs}}\}}{B+1}
+$$
+
+右尾计数保留等号以处理并列统计量；分子、分母加一可避免有限模拟报告 $p=0$。实现先缓存全部成对距离，随后重排仅操作下标。由于直接使用距离矩阵，计算过程不需要 `RANN` 或 `boot`。
+
+```{r energy-test-functions}
+energy_distance_score <- function(D, index_x) {
+  total_n <- nrow(D)
+  index_y <- setdiff(seq_len(total_n), index_x)
+  group_sizes <- c(length(index_x), length(index_y))
+  cross_distance <- mean(D[index_x, index_y, drop = FALSE])
+  within_x <- mean(D[index_x, index_x, drop = FALSE])
+  within_y <- mean(D[index_y, index_y, drop = FALSE])
+  prod(group_sizes) / total_n * (2 * cross_distance - within_x - within_y)
+}
+
+permutation_energy <- function(x, y, B = 99999L) {
+  stopifnot(is.numeric(x), is.numeric(y),
+            is.null(dim(x)), is.null(dim(y)),
+            length(x) >= 2L, length(y) >= 2L,
+            all(is.finite(c(x, y))),
+            length(B) == 1L, is.finite(B), B >= 1, B == as.integer(B))
+  n <- length(x)
+  m <- length(y)
+  z <- c(x, y)
+  N <- n + m
+  D <- abs(outer(z, z, FUN = "-"))
+  observed <- energy_distance_score(D, seq_len(n))
+  permuted <- replicate(B, {
+    index_x <- sample.int(N, size = n, replace = FALSE)
+    energy_distance_score(D, index_x)
+  })
+  tolerance <- 1e-10 * max(1, abs(observed))
+  exceed <- sum(permuted >= observed - tolerance)
+  p_value <- (1 + exceed) / (B + 1)
+  list(statistic = observed,
+       energy_difference = observed * N / (n * m),
+       p.value = p_value,
+       mcse = sqrt(p_value * (1 - p_value) / B),
+       B = B, exceed = exceed, permuted = permuted)
+}
+```
+
+下列代码从 `chickwts` 中按饲料类型提取体重。`with` 显式限定变量所属数据集，与题目使用 `attach`、`detach` 的提取目标一致。
+
+```{r energy-test-chickwts}
+data("chickwts", package = "datasets")
+x_energy <- as.vector(with(chickwts, weight[feed == "soybean"]))
+y_energy <- as.vector(with(chickwts, weight[feed == "linseed"]))
+z_energy <- c(x_energy, y_energy)
+
+set.seed(1003107)
+energy_result <- permutation_energy(x_energy, y_energy, B = 99999L)
+energy_table <- data.frame(
+  n_soybean = length(x_energy),
+  m_linseed = length(y_energy),
+  Energy_difference = energy_result$energy_difference,
+  T_E = energy_result$statistic,
+  P_value = energy_result$p.value,
+  MCSE = energy_result$mcse,
+  Permutations = energy_result$B
+)
+knitr::kable(energy_table, digits = 6,
+             caption = "大豆与亚麻籽喂养组的两样本能量检验")
+```
+
+本次分析的大豆组样本量为 `r length(x_energy)`，亚麻籽组为 `r length(y_energy)`。样本能量差异估计为 `r sprintf("%.6f", energy_result$energy_difference)`，缩放后的 $T_E=$ `r sprintf("%.6f", energy_result$statistic)`。重排得到 $p=$ `r sprintf("%.5f", energy_result$p.value)`，Monte Carlo 标准误为 `r sprintf("%.5f", energy_result$mcse)`。据此在 $\alpha=0.05$ 时 `r if (energy_result$p.value > 0.05) "不拒绝" else "拒绝"` $H_0$。结果与练习 10.3 的 CvM 检验一致：尚无充分证据认为两种饲料对应的体重分布有差异，也不能将不拒绝解释为证明两分布相等。
+
+```{r energy-test-plot}
+hist(energy_result$permuted, breaks = 45, col = "#DCEAF2", border = "white",
+     main = "Energy statistic under label reshuffling",
+     xlab = expression(T[E]))
+abline(v = energy_result$statistic, col = "#C46A32", lwd = 2)
+legend("topright", "Sample statistic", col = "#C46A32", lwd = 2, bty = "n")
+```
+
+## 补充题二 连续情形下 M--H 算法的平稳性证明
+
+**题目：** 根据所给图片中的连续情形 Metropolis--Hastings 算法，
+证明其目标分布是该马尔可夫链的平稳分布。
+
+### 把移动与停留写入转移核
+
+记 $f$ 为目标密度，要求 $f\geq0$ 且 $\int f(s)\,ds=1$。当前点记为 $s$，候选点记为 $r$，建议机制的密度为 $g(r\mid s)$，对任意当前点均满足 $\int g(r\mid s)\,dr=1$。当 $f(s)>0$ 且候选点满足 $g(r\mid s)>0$ 时，M--H 接受概率写为
+
+$$
+\alpha(s,r)=\min\left\{1,
+\frac{f(r)g(s\mid r)}{f(s)g(r\mid s)}\right\}.
+$$
+
+候选点若处于 $f(r)=0$ 的区域，应拒绝移动；而 $g(r\mid s)=0$ 的点无法由该建议机制生成，其接受概率的具体赋值不会改变转移核。以下只在目标密度为正的状态上讨论更新，目标概率为零的部分不影响平稳性积分。
+
+把接受并移动的部分与拒绝停留的部分分开，令
+
+$$
+a(s,r)=g(r\mid s)\alpha(s,r),
+\qquad
+\rho(s)=1-\int a(s,r)\,dr.
+$$
+
+$\rho(s)$ 表示在 $s$ 处拒绝候选值的概率。接受概率介于 0 和 1 之间，因而 $0\leq\rho(s)\leq1$。一步转移必须同时包含连续移动和原点停留：
+
+$$
+P(s,dr)=a(s,r)\,dr+\rho(s)\delta_s(dr),
+$$
+
+对任意可测集合 $A$，同一转移核也可表示为
+
+$$
+P(s,A)=\int_A a(s,r)\,dr+\rho(s)I_A(s).
+$$
+
+其中 $\delta_s$ 为位于 $s$ 的 Dirac 点质量。接受时移动到候选点，拒绝时则以正概率留在当前位置。连续状态空间中，单点的 Lebesgue 测度为零，所以停留项不能只写成普通密度中的 $I\{r=s\}$ 再对 $dr$ 积分，必须单独保留点质量。
+
+### 建立转移的对称关系
+
+将接受率代入后，对 $f(s),f(r)>0$ 的点有
+
+$$
+\begin{aligned}
+f(s)a(s,r)
+&=f(s)g(r\mid s)
+  \min\left\{1,\frac{f(r)g(s\mid r)}{f(s)g(r\mid s)}\right\}\\
+&=\min\{f(s)g(r\mid s),f(r)g(s\mid r)\}\\
+&=f(r)g(s\mid r)
+  \min\left\{1,\frac{f(s)g(r\mid s)}{f(r)g(s\mid r)}\right\}\\
+&=f(r)a(r,s).
+\end{aligned}
+$$
+
+若某一方向的建议密度为零，两侧对应的最小值同为零，关系仍然有效。这就建立了移动部分的详细平衡。停留部分的联合测度为 $f(s)\rho(s)\,ds\,\delta_s(dr)$，它仅分布在 $s=r$ 的对角线上，交换两个坐标后保持不变。因此，完整转移核在测度意义下满足
+
+$$
+f(s)\,ds\,P(s,dr)=f(r)\,dr\,P(r,ds).
+$$
+
+### 对转移核积分得到不变分布
+
+对任意可测集合 $A$，利用上述对称关系，并对非负被积函数交换积分顺序，得到
+
+$$
+\begin{aligned}
+\int f(s)P(s,A)\,ds
+&=\int\int_A f(s)a(s,r)\,dr\,ds
+  +\int_A f(s)\rho(s)\,ds\\
+&=\int_A f(r)\left\{\int a(r,s)\,ds\right\}\,dr
+  +\int_A f(r)\rho(r)\,dr\\
+&=\int_A f(r)\{1-\rho(r)\}\,dr
+  +\int_A f(r)\rho(r)\,dr\\
+&=\int_A f(r)\,dr.
+\end{aligned}
+$$
+
+因此，若更新前 $X_t$ 服从密度 $f$，更新后的概率仍为 $f(r)\,dr$。目标分布由此是该连续状态 M--H 链的不变分布，链也关于目标分布可逆。推导并不以建议对称为前提；对称建议只会把接受比约成 $f(r)/f(s)$。若已知的只是未归一化目标密度，公共常数同样会在比值中抵消。
+
+上述结论说明目标分布在一次更新下保持不变。要进一步保证任意初值的分布趋近目标，还需合适的不可约性、非周期性等遍历条件，不能仅凭不变性断定收敛。
+
+## 11.6 标准 Laplace 分布的随机游走 Metropolis 抽样
+
+**题目：** 用正态增量构造随机游走 Metropolis 算法生成标准 Laplace
+分布，比较不同建议方差下的链，并计算每条链的接受率。
+
+### 接受概率
+
+本题的目标是标准双指数分布，其密度为
+
+$$
+\pi(x)=\frac12 e^{-|x|},\qquad x\in\mathbb R.
+$$
+
+在 $X_t=x$ 处加入正态增量：令 $X^*=x+\varepsilon$，$\varepsilon\sim N(0,\tau^2)$。正反方向的建议密度相同，故接受率化简为
+
+$$
+\alpha(x,X^*)=\min\left\{1,\frac{\pi(X^*)}{\pi(x)}\right\}
+=\min\{1,\exp(|x|-|X^*|)\}.
+$$
+
+另取独立均匀随机数 $U$。满足 $\log U\leq\min(0,|x|-|X^*|)$ 时移动到 $X^*$，否则沿用 $x$。代码在对数尺度判断，可避免直接计算指数比值带来的数值不稳定。
+
+### 多链诊断及终止准则
+
+假设共有 $K$ 条独立链，每条保留 $L$ 个状态。以 $\overline\theta_k$、$s_k^2$ 表示第 $k$ 条链的均值和样本方差，$\overline\theta$ 表示各链均值的平均。链内、链间变异及传统诊断量为
+
+$$
+W=\frac1K\sum_{k=1}^K s_k^2,\qquad
+B_{\mathrm{GR}}=\frac{L}{K-1}\sum_{k=1}^K
+(\overline\theta_k-\overline\theta)^2,
+$$
+
+$$
+\widehat V=\frac{L-1}{L}W+\frac{B_{\mathrm{GR}}}L,
+\qquad \widehat R=\sqrt{\frac{\widehat V}{W}}.
+$$
+
+这里 $B_{\mathrm{GR}}$ 表示链间变异，不能与置换次数 $B$ 混淆。公式及分链思路见 [Stan 参考手册](https://mc-stan.org/docs/reference-manual/analysis.html#potential-scale-reduction)。除传统 $\widehat R$ 外，还将每条保留轨迹分成前后两半，再计算 split-$\widehat R$；本文的指标未使用秩正态化。
+
+每个建议尺度均从 $-10,-3,3,10$ 启动四条链。程序以 1000 次更新为一批，在每个检查点去掉当前轨迹的前半段，使用后半段计算 $X$ 与 $X^2$ 的诊断，从位置和尺度两方面观察链间一致性。只有传统与分链诊断全部低于 1.2，且每条链累计运行不少于 40000 次时才结束。最小长度有助于稳定矩估计及效率比较，但诊断达标并非有限步严格收敛的证明；超过最大长度仍不达标则终止并报错。
+
+```{r mcmc-shared-functions}
+classic_rhat <- function(z) {
+  z <- as.matrix(z)
+  time_n <- nrow(z)
+  chain_n <- ncol(z)
+  stopifnot(time_n >= 2L, chain_n >= 2L, all(is.finite(z)))
+  within <- mean(apply(z, 2L, var))
+  if (within <= 0) return(Inf)
+  between <- time_n * var(colMeans(z))
+  variance_estimate <- (time_n - 1) / time_n * within + between / time_n
+  sqrt(variance_estimate / within)
+}
+
+halved_rhat <- function(z) {
+  half <- floor(nrow(z) / 2)
+  stopifnot(half >= 2L)
+  # 前后各取相同长度；原轨迹为奇数时不使用正中的状态。
+  classic_rhat(cbind(z[seq_len(half), , drop = FALSE],
+                    z[(nrow(z) - half + 1L):nrow(z), , drop = FALSE]))
+}
+
+summarize_rhat <- function(draws, monitored) {
+  quantities <- monitored(draws)
+  data.frame(
+    Quantity = names(quantities),
+    Rhat = vapply(quantities, classic_rhat, numeric(1)),
+    Split_Rhat = vapply(quantities, halved_rhat, numeric(1)),
+    row.names = NULL
+  )
+}
+
+sample_until_diagnosed <- function(transition, initial, monitored,
+                                 batch = 1000L, min_total = 40000L,
+                                 max_total = 200000L, threshold = 1.2) {
+  state <- as.matrix(initial)       # 状态矩阵按链排列行，按分量排列列
+  K <- nrow(state)
+  d <- ncol(state)
+  stopifnot(K >= 2L, batch >= 8L, min_total <= max_total,
+            max_total %% batch == 0L)
+  draws <- array(NA_real_, dim = c(max_total, K, d))
+  accepted <- matrix(FALSE, nrow = max_total, ncol = K)
+  history <- data.frame(Iteration = integer(), Burn_in = integer(),
+                        Retained = integer(), Max_Rhat = numeric())
+  first_pass <- NA_integer_
+  total <- 0L
+  repeat {
+    for (i in seq_len(batch)) {
+      move <- transition(state)
+      state <- move$state
+      total <- total + 1L
+      draws[total, , ] <- state
+      accepted[total, ] <- move$accepted
+    }
+    burn <- total %/% 2L
+    post <- draws[(burn + 1L):total, , , drop = FALSE]
+    diag <- summarize_rhat(post, monitored)
+    max_rhat <- max(diag$Rhat, diag$Split_Rhat)
+    history <- rbind(history, data.frame(
+      Iteration = total, Burn_in = burn, Retained = total - burn,
+      Max_Rhat = max_rhat))
+    if (is.na(first_pass) && is.finite(max_rhat) && max_rhat < threshold) {
+      first_pass <- total
+    }
+    if (total >= min_total && is.finite(max_rhat) && max_rhat < threshold) {
+      break
+    }
+    if (total >= max_total) stop("MCMC has not passed the Rhat threshold")
+  }
+  list(draws = draws[seq_len(total), , , drop = FALSE], post = post,
+       acceptance = colMeans(accepted[(burn + 1L):total, , drop = FALSE]),
+       total = total, burn = burn, retained = total - burn,
+       first_pass = first_pass, diagnostics = diag, history = history)
+}
+
+# 先以各链自相关的初始正单调序列估计 ESS，再加总以比较混合效率。
+estimate_chain_ess <- function(x) {
+  n <- length(x)
+  lag_max <- min(5000L, n - 1L)
+  rho <- as.numeric(acf(x, lag.max = lag_max, plot = FALSE)$acf)
+  number_pairs <- length(rho) %/% 2L
+  pairs <- rho[2L * seq_len(number_pairs) - 1L] +
+           rho[2L * seq_len(number_pairs)]
+  first_nonpositive <- which(pairs <= 0)[1L]
+  if (!is.na(first_nonpositive)) {
+    pairs <- pairs[seq_len(first_nonpositive - 1L)]
+  }
+  tau <- max(1, -1 + 2 * sum(cummin(pairs)))
+  min(n, n / tau)
+}
+
+sum_chain_ess <- function(z) sum(apply(z, 2L, estimate_chain_ess))
+```
+
+### 不同步长的抽样表现
+
+实验选择 $\tau\in\{0.1,0.5,2,10\}$，即建议方差分别为 $0.01,0.25,4,100$。为便于比较，各尺度采用同一组初始状态和同一停止判据。
+
+```{r ex11-6-simulation}
+make_laplace_update <- function(tau) {
+  force(tau)
+  function(state) {
+    current <- state[, 1L]
+    proposed <- current + rnorm(nrow(state), sd = tau)
+    accepted <- log(runif(nrow(state))) <= pmin(0, abs(current) - abs(proposed))
+    state[accepted, 1L] <- proposed[accepted]
+    list(state = state, accepted = accepted)
+  }
+}
+
+laplace_quantities <- function(draws) {
+  list(X = draws[, , 1L], X_squared = draws[, , 1L]^2)
+}
+
+tau_grid <- c(0.1, 0.5, 2, 10)
+laplace_runs <- lapply(seq_along(tau_grid), function(j) {
+  set.seed(110600 + j)
+  sample_until_diagnosed(make_laplace_update(tau_grid[j]),
+                       matrix(c(-10, -3, 3, 10), ncol = 1L),
+                       laplace_quantities)
+})
+
+laplace_convergence <- do.call(rbind, lapply(seq_along(tau_grid), function(j) {
+  fit <- laplace_runs[[j]]
+  data.frame(SD = tau_grid[j], Proposal_variance = tau_grid[j]^2,
+             First_pass = fit$first_pass, Iterations = fit$total,
+             Retained_per_chain = fit$retained,
+             Max_Rhat = max(fit$diagnostics$Rhat, fit$diagnostics$Split_Rhat))
+}))
+knitr::kable(laplace_convergence, digits = 5,
+             caption = "Laplace 链的 Gelman--Rubin 监控结果")
+
+laplace_acceptance <- data.frame(
+  SD = tau_grid,
+  do.call(rbind, lapply(laplace_runs, function(fit) fit$acceptance))
+)
+names(laplace_acceptance)[-1L] <- paste0("Chain_", 1:4)
+laplace_acceptance$Pooled <- rowMeans(laplace_acceptance[, -1L])
+knitr::kable(laplace_acceptance, digits = 4,
+             caption = "每条保留链的接受率（接受次数 / 建议次数）")
+
+laplace_moments <- do.call(rbind, lapply(seq_along(tau_grid), function(j) {
+  z <- laplace_runs[[j]]$post[, , 1L]
+  data.frame(SD = tau_grid[j], Mean = mean(z), Variance = var(as.vector(z)),
+             Lag_1_ACF = mean(apply(z, 2L, function(v) {
+               as.numeric(acf(v, lag.max = 1L, plot = FALSE)$acf)[2L]
+             })), ESS = sum_chain_ess(z))
+}))
+knitr::kable(laplace_moments, digits = 4,
+             caption = "Laplace 保留样本的矩、自相关与近似有效样本量")
+```
+
+`First_pass` 记录首次在检查点满足全部诊断阈值时的累计长度；`Iterations` 则是在同时满足最小运行长度后真正停止的位置。各尺度结束时最大 $\widehat R$ 为 `r sprintf("%.5f", max(laplace_convergence$Max_Rhat))`，低于 1.2。表中的四项链接受率分别按最终保留区间的接受次数除以建议次数计算。矩估计的理论参照是 $E(X)=0$、$\operatorname{Var}(X)=2$。
+
+```{r ex11-6-rhat}
+colors_mcmc <- c("#D55E00", "#009E73", "#0072B2", "#CC79A7")
+rhat_range <- range(c(1, 1.2, unlist(lapply(laplace_runs, function(fit) {
+  fit$history$Max_Rhat
+}))))
+plot(NA, xlim = c(0, max(laplace_convergence$Iterations)), ylim = rhat_range,
+     xlab = "Iterations per chain", ylab = "Maximum R-hat",
+     main = "Gelman-Rubin monitoring: Laplace")
+for (j in seq_along(tau_grid)) {
+  lines(laplace_runs[[j]]$history$Iteration,
+        laplace_runs[[j]]$history$Max_Rhat, col = colors_mcmc[j], lwd = 1.6)
+}
+abline(h = 1.2, col = "#C46A32", lty = 2)
+legend("topright", paste0("proposal SD = ", tau_grid),
+       col = colors_mcmc, lwd = 1.6, bty = "n")
+```
+
+```{r ex11-6-trace, fig.height=5.6}
+op <- par(mfrow = c(2, 2), mar = c(4.2, 4.2, 2.8, 1.1))
+for (j in seq_along(tau_grid)) {
+  fit <- laplace_runs[[j]]
+  shown <- seq_len(min(5000L, fit$total))
+  matplot(shown, fit$draws[shown, , 1L], type = "l", lty = 1,
+          col = colors_mcmc, xlab = "Iteration", ylab = "X",
+          main = paste0("Proposal SD = ", tau_grid[j]))
+  abline(h = 0, col = "grey50", lty = 2)
+}
+par(op)
+```
+
+```{r ex11-6-density, fig.height=5.6}
+op <- par(mfrow = c(2, 2), mar = c(4.2, 4.2, 2.8, 1.1))
+for (j in seq_along(tau_grid)) {
+  z <- as.vector(laplace_runs[[j]]$post[, , 1L])
+  hist(z, probability = TRUE, breaks = 70, xlim = c(-8, 8), ylim = c(0, 0.56),
+       col = "#DCEAF2", border = "white", xlab = "X",
+       main = paste0("Retained: proposal SD = ", tau_grid[j]))
+  curve(0.5 * exp(-abs(x)), from = -8, to = 8, add = TRUE,
+        col = "#C46A32", lwd = 2)
+}
+par(op)
+```
+
+```{r ex11-6-acf, fig.height=5.6}
+op <- par(mfrow = c(2, 2), mar = c(4.2, 4.2, 2.8, 1.1))
+for (j in seq_along(tau_grid)) {
+  z <- laplace_runs[[j]]$post[, , 1L]
+  mean_acf <- rowMeans(sapply(seq_len(ncol(z)), function(k) {
+    as.numeric(acf(z[, k], lag.max = 100L, plot = FALSE)$acf)
+  }))
+  plot(0:100, mean_acf, type = "h", ylim = c(-0.1, 1),
+       xlab = "Lag", ylab = "Mean ACF",
+       main = paste0("Proposal SD = ", tau_grid[j]))
+  abline(h = 0, col = "grey50")
+}
+par(op)
+```
+
+小尺度 $\tau=0.1$ 通常容易接受，但相邻更新的位移很小，导致较强的自相关和较少的有效样本。适中的建议尺度能够提高移动幅度；尺度增至 $\tau=10$ 后，更多候选点落在密度较低处，拒绝增多，轨迹因而出现停留平台。四个实验中，$X$ 的近似 ESS 最大时对应 $\tau=$ `r tau_grid[which.max(laplace_moments$ESS)]`。评估抽样效率需要同时参考轨迹、相关性和 ESS，不能只比较接受率。
+
+以 $\tau=0.1$ 为例，即使 $\widehat R$ 已过关，保留样本方差也只有 `r sprintf("%.4f", laplace_moments$Variance[1])`，低于理论值 2；近似 ESS 为 `r sprintf("%.1f", laplace_moments$ESS[1])`。这表明 1.2 是较宽松的门槛，诊断达标并不保证矩估计精确。若需用这一小步长准确估计方差，应增加迭代或改用更合适的尺度。$\tau=10$ 与 $\tau=2$ 在本次实验中的 ESS 相近，此处的比较仅适用于所选尺度及这次模拟，不能据此宣称某个尺度在理论上最优。
+
+## 11.10 二项--Beta 联合分布的 Gibbs 抽样
+
+**题目：** 对联合密度
+
+$$
+f(x,y)\propto {n\choose x}y^{x+a-1}(1-y)^{n-x+b-1},
+\quad x=0,1,\ldots,n,\quad 0\leq y\leq1,
+$$
+
+构造 Gibbs 抽样器，生成目标联合分布的链，并监控收敛性。
+
+### 全条件分布与交替更新
+
+取 $a,b>0$，并令 $n$ 为正整数。固定 $y$ 后，关于 $x$ 的因子构成二项分布；固定 $x$ 后，关于 $y$ 的核为 Beta 密度。因此两个全条件分布是
+
+$$
+X\mid Y=y\sim\operatorname{Binomial}(n,y),\qquad
+Y\mid X=x\sim\operatorname{Beta}(x+a,n-x+b).
+$$
+
+采用依次更新两个分量的扫描方式，第 $t$ 轮执行
+
+$$
+X^{(t)}\sim\operatorname{Binomial}(n,Y^{(t-1)}),\qquad
+Y^{(t)}\sim\operatorname{Beta}(X^{(t)}+a,n-X^{(t)}+b).
+$$
+
+更新 $Y$ 时使用本轮新抽取的 $X^{(t)}$，再把 $(X^{(t)},Y^{(t)})$ 作为一对状态保存。全条件抽样无需另设接受拒绝判断，但连续两轮仍可能相关。
+
+题设未指定参数数值，示例取 $a=2,b=3,n=20$，实现则允许传入其他合法参数。四个初始 $Y$ 值设为 $0.01,0.25,0.75,0.99$，对应 $X$ 初值使用 $ny$ 的四舍五入值。沿用前题的批次延长和最小长度规则，对 $X,Y,X^2,Y^2,XY$ 同时计算传统与分链诊断；仅当这些指标全部小于 1.2 时才可停止。
+
+```{r ex11-10-gibbs}
+sample_beta_binomial <- function(n, a, b, initial_y = c(0.01, 0.25, 0.75, 0.99),
+                                min_total = 40000L) {
+  stopifnot(length(n) == 1L, is.finite(n), n >= 1, n == as.integer(n),
+            length(a) == 1L, length(b) == 1L,
+            is.finite(a), is.finite(b), a > 0, b > 0,
+            length(initial_y) >= 2L,
+            all(is.finite(initial_y)), all(initial_y >= 0 & initial_y <= 1))
+  initial <- cbind(X = round(n * initial_y), Y = initial_y)
+  transition <- function(state) {
+    K <- nrow(state)
+    x_new <- rbinom(K, size = n, prob = state[, 2L])
+    y_new <- rbeta(K, shape1 = x_new + a, shape2 = n - x_new + b)
+    list(state = cbind(X = x_new, Y = y_new), accepted = rep(TRUE, K))
+  }
+  monitored <- function(draws) {
+    x <- draws[, , 1L]
+    y <- draws[, , 2L]
+    list(X = x, Y = y, X_squared = x^2, Y_squared = y^2, XY = x * y)
+  }
+  sample_until_diagnosed(transition, initial, monitored, min_total = min_total)
+}
+
+n_bb <- 20L
+a_bb <- 2
+b_bb <- 3
+set.seed(1110)
+gibbs_fit <- sample_beta_binomial(n_bb, a_bb, b_bb)
+x_gibbs <- as.vector(gibbs_fit$post[, , 1L])
+y_gibbs <- as.vector(gibbs_fit$post[, , 2L])
+knitr::kable(gibbs_fit$diagnostics, digits = 6,
+             caption = "Gibbs 保留链全部监控量的 Gelman--Rubin 诊断")
+```
+
+每条链累计更新 `r gibbs_fit$total` 次，去掉前 `r gibbs_fit$burn` 次后留下 `r gibbs_fit$retained` 对状态。第一次在检查点通过全部监控量的时刻为 `r gibbs_fit$first_pass` 次更新；最终最大 $\widehat R$ 是 `r sprintf("%.6f", max(gibbs_fit$diagnostics$Rhat, gibbs_fit$diagnostics$Split_Rhat))`，满足小于 1.2 的要求。
+
+### 用边际与理论矩检验模拟结果
+
+对联合分布中的 $x$ 求和，并使用二项式定理，可以得到 $Y$ 的边际密度：
+
+$$
+f_Y(y)=\frac{y^{a-1}(1-y)^{b-1}}{B(a,b)},\qquad
+Y\sim\operatorname{Beta}(a,b).
+$$
+
+另一方面，消去连续变量 $y$ 后可得 Beta--Binomial 边际概率：
+
+$$
+P(X=x)={n\choose x}\frac{B(x+a,n-x+b)}{B(a,b)}.
+$$
+
+应用条件期望和条件方差分解，理论矩为
+
+$$
+\begin{aligned}
+E(Y)&=\frac{a}{a+b},&
+\operatorname{Var}(Y)&=\frac{ab}{(a+b)^2(a+b+1)},\\
+E(X)&=\frac{na}{a+b},&
+\operatorname{Var}(X)&=\frac{nab(a+b+n)}{(a+b)^2(a+b+1)},\\
+\operatorname{Cov}(X,Y)&=n\operatorname{Var}(Y).
+\end{aligned}
+$$
+
+代入演示参数 $a=2,b=3,n=20$，得到 $E(Y)=0.4$、$\operatorname{Var}(Y)=0.04$、$E(X)=8$、$\operatorname{Var}(X)=20$ 以及 $\operatorname{Cov}(X,Y)=0.8$。这些数值用于核对抽样结果。
+
+```{r ex11-10-moments}
+s_bb <- a_bb + b_bb
+gibbs_moments <- data.frame(
+  Statistic = c("E(X)", "Var(X)", "E(Y)", "Var(Y)", "Cov(X,Y)"),
+  Empirical = c(mean(x_gibbs), var(x_gibbs), mean(y_gibbs),
+                var(y_gibbs), cov(x_gibbs, y_gibbs)),
+  Theoretical = c(n_bb * a_bb / s_bb,
+                  n_bb * a_bb * b_bb * (s_bb + n_bb) / (s_bb^2 * (s_bb + 1)),
+                  a_bb / s_bb, a_bb * b_bb / (s_bb^2 * (s_bb + 1)),
+                  n_bb * a_bb * b_bb / (s_bb^2 * (s_bb + 1)))
+)
+knitr::kable(gibbs_moments, digits = 5,
+             caption = "Gibbs 样本矩与联合分布理论矩的比较")
+
+gibbs_efficiency <- data.frame(
+  Variable = c("X", "Y"),
+  Retained_draws = length(x_gibbs),
+  Approximate_ESS = c(sum_chain_ess(gibbs_fit$post[, , 1L]),
+                      sum_chain_ess(gibbs_fit$post[, , 2L]))
+)
+knitr::kable(gibbs_efficiency, digits = 1,
+             caption = "Gibbs 样本的近似有效样本量")
+```
+
+```{r ex11-10-trace, fig.height=5.6}
+op <- par(mfrow = c(2, 1), mar = c(3.2, 4, 2, 1))
+shown_gibbs <- seq_len(min(2000L, gibbs_fit$total))
+matplot(shown_gibbs, gibbs_fit$draws[shown_gibbs, , 1L], type = "l",
+        lty = 1, col = colors_mcmc, xlab = "Iteration", ylab = "X",
+        main = "Gibbs sampler: four X chains")
+matplot(shown_gibbs, gibbs_fit$draws[shown_gibbs, , 2L], type = "l",
+        lty = 1, col = colors_mcmc, xlab = "Iteration", ylab = "Y",
+        main = "Gibbs sampler: four Y chains")
+par(op)
+```
+
+```{r ex11-10-marginals, fig.height=3.8}
+op <- par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+x_grid <- 0:n_bb
+pmf_bb <- exp(lchoose(n_bb, x_grid) +
+                lbeta(x_grid + a_bb, n_bb - x_grid + b_bb) - lbeta(a_bb, b_bb))
+freq_bb <- as.numeric(table(factor(x_gibbs, levels = x_grid))) / length(x_gibbs)
+plot(x_grid, freq_bb, type = "h", lwd = 3, col = "grey55",
+     ylim = c(0, 1.1 * max(c(freq_bb, pmf_bb))),
+     xlab = "X", ylab = "Probability", main = "Beta-binomial marginal")
+points(x_grid, pmf_bb, col = "#C46A32", pch = 16)
+legend("topright", c("Empirical", "Theoretical"),
+       col = c("grey55", "red"), lty = c(1, NA), pch = c(NA, 16), bty = "n")
+hist(y_gibbs, probability = TRUE, breaks = 40, xlim = c(0, 1),
+     col = "#DCEAF2", border = "white", xlab = "Y", main = "Beta(2, 3) marginal")
+curve(dbeta(x, a_bb, b_bb), from = 0, to = 1, add = TRUE, col = "#C46A32", lwd = 2)
+par(op)
+```
+
+```{r ex11-10-joint-rhat, fig.height=3.8}
+op <- par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+# 散点图最多显示等距抽取的 4000 对状态；数值汇总仍基于全部保留数据。
+plot_ind <- unique(round(seq(1, length(x_gibbs), length.out = 4000L)))
+plot(x_gibbs[plot_ind], y_gibbs[plot_ind], pch = 16, cex = 0.35,
+     col = adjustcolor("#0072B2", alpha.f = 0.2),
+     xlab = "X", ylab = "Y", main = "Retained joint sample")
+hist_gr <- gibbs_fit$history
+plot(hist_gr$Iteration, hist_gr$Max_Rhat, type = "l", lwd = 1.8,
+     ylim = range(c(1, 1.2, hist_gr$Max_Rhat)),
+     xlab = "Iterations per chain", ylab = "Maximum R-hat",
+     main = "Gelman-Rubin monitoring")
+abline(h = 1.2, col = "#C46A32", lty = 2)
+par(op)
+```
+
+从离散边际的频率与理论概率、连续边际的直方图与密度曲线，以及样本矩与理论矩的对照来看，Gibbs 输出与目标联合分布相符。散点图反映 $X,Y$ 正相关，因此样本对必须来自同一轮更新，不能将两条边际序列随意重配。虽然每次全条件更新均可接受，链的序列相关仍使有效样本量低于保留状态总数。
+
+# 第七次 · 浮点运算与数值积分
+
+
+
+
+
+
+## 13.1 指数与对数复合运算的浮点误差
+
+在实数运算中，$\log(e^x)=x$ 对所有实数 $x$ 成立，而
+$e^{\log x}=x$ 的适用条件为 $x>0$。计算机用有限位数存储浮点数，
+执行 `exp`、`log` 时可能发生舍入，因此复合运算的结果未必与输入逐位一致。
+
+以 $x=0.1$ 为例，分别通过 `==` 与 `all.equal` 检查严格相等和数值近似。
+
+```{r ex13-1-comparison}
+x <- 0.1
+composed <- c(log(exp(x)), exp(log(x)))
+values <- c(x, composed)
+
+check_table <- data.frame(
+  Formula = c("x", "log(exp(x))", "exp(log(x))"),
+  Number = sprintf("%.17g", values),
+  Exact = values == x,
+  Approx = vapply(values, function(v) {
+    isTRUE(all.equal(v, x))
+  }, logical(1))
+)
+knitr::kable(check_table, caption = "严格比较与容差比较的结果")
+
+setNames(composed - x, c("log_exp_error", "exp_log_error"))
+```
+
+该例的误差约为 $10^{-17}$ 至 $10^{-16}$ 量级，足以使严格比较得到
+`FALSE`，但仍在 `all.equal` 的默认容差内，故近似比较为 `TRUE`。
+可见，只要中间结果能被正常表示且精度损失较小，这两个等式在数值意义上通常**近似成立**。
+
+这一结论也有适用范围。例如令 $x=1000$，$e^{1000}$ 超过双精度的表示上限，
+会在取对数之前发生上溢。
+
+```{r ex13-1-overflow}
+large_x <- 1000
+exp_value <- exp(large_x)
+c(exp_x = exp_value,
+  log_exp_x = log(exp_value),
+  nearly_equal = isTRUE(all.equal(log(exp_value), large_x)))
+```
+
+计算会得到 `log(exp(1000)) = Inf`，因而无法近似还原 1000。
+在实数范围讨论另一复合式 $\exp(\log x)$ 时，还需满足 $x>0$ 的定义域条件。
+
+## 13.3 借助对数 Gamma 函数求无穷级数
+
+设向量 $a$ 的维数为 $d=\operatorname{length}(a)$，并令 $r^2=\|a\|^2$。将所求级数表示为
+
+$$
+S(a)=\sum_{k=0}^{\infty}t_k,
+$$
+
+其中
+
+$$
+t_k=\frac{(-1)^k}{k!\,2^k}\cdot
+\frac{r^{2k+2}}{(2k+1)(2k+2)}\cdot
+\frac{\Gamma\bigl((d+1)/2\bigr)\Gamma(k+3/2)}
+{\Gamma(k+d/2+1)}.
+$$
+
+### （a）第 $k$ 项的数值计算
+
+对 $r>0$，先在对数尺度上求各项的绝对值：
+
+$$
+\begin{aligned}
+\log|t_k|
+={}&(k+1)\log(r^2)-\log\Gamma(k+1)-k\log2\\
+&-\log(2k+1)-\log(2k+2)\\
+&+\log\Gamma\!\left(\frac{d+1}{2}\right)
+ +\log\Gamma\!\left(k+\frac32\right)
+ -\log\Gamma\!\left(k+\frac d2+1\right).
+\end{aligned}
+$$
+
+再由 $t_k=(-1)^k\exp\{\log|t_k|\}$ 还原该项。
+这里用 `lgamma` 代替阶乘及 Gamma 函数的直接求值，以减少中间结果上溢的风险。
+如果该项的大小已超出双精度的表示能力，则保留符号和绝对值的对数作为输出。
+零向量 $a=0$ 对应的每一项均为 0。
+
+```{r ex13-3-term}
+term_value <- function(k, a, log_form = FALSE) {
+  if (length(k) != 1L || !is.finite(k) ||
+      k < 0 || k != trunc(k)) {
+    stop("k should be a nonnegative integer")
+  }
+  if (!is.numeric(a) || !length(a) || any(!is.finite(a))) {
+    stop("a should be a nonempty finite numeric vector")
+  }
+
+  dimension <- length(a)
+  radius_sq <- sum(a * a)
+  term_sign <- if (k %% 2L) -1 else 1
+  log_size <- -Inf
+
+  if (radius_sq > 0) {
+    log_size <- (k + 1) * log(radius_sq) - lgamma(k + 1) -
+      k * log(2) - log(2 * k + 1) - log(2 * k + 2) +
+      lgamma((dimension + 1) / 2) + lgamma(k + 1.5) -
+      lgamma(k + dimension / 2 + 1)
+  }
+
+  if (log_form) {
+    return(c(sign = term_sign, log_abs = log_size))
+  }
+  term_sign * exp(log_size)
+}
+
+# 直接表示可能下溢时，仍可保留符号与对数大小。
+term_value(1000, rep(0.05, 500), log_form = TRUE)
+```
+
+### （b）通过递推累加级数
+
+由 Gamma 函数的递推恒等式 $\Gamma(z+1)=z\Gamma(z)$，可将相邻项之比化为
+
+$$
+\boxed{
+\frac{t_{k+1}}{t_k}
+=-\frac{r^2}{2(k+1)}
+\frac{(2k+1)(2k+2)}{(2k+3)(2k+4)}
+\frac{k+3/2}{k+d/2+1}
+}.
+$$
+
+递推所需的初始项为
+
+$$
+t_0=\frac{r^2}{2}
+\frac{\Gamma\bigl((d+1)/2\bigr)\Gamma(3/2)}
+{\Gamma(d/2+1)}.
+$$
+
+首项按前述对数表达式求出后，其余项均可由相邻项的比值生成，无须反复求 Gamma 函数。
+累加时采用 Kahan 补偿算法控制舍入误差；当当前项相对于给定容差足够小时结束迭代。
+
+```{r ex13-3-sum}
+sum_series <- function(a, tol = 1e-13, max_terms = 100000L) {
+  if (!is.numeric(a) || !length(a) || any(!is.finite(a))) {
+    stop("a should be a nonempty finite numeric vector")
+  }
+  if (!is.finite(tol) || tol <= 0 ||
+      !is.finite(max_terms) || max_terms < 2) {
+    stop("positive tolerance and at least two terms are required")
+  }
+
+  dimension <- length(a)
+  radius_sq <- sum(a * a)
+  if (radius_sq == 0) return(list(value = 0, terms = 1L))
+
+  current <- term_value(0, a)
+  accumulated <- current
+  compensation <- 0
+  if (!is.finite(current)) stop("the first term is not finite")
+
+  for (j in seq_len(max_terms - 1L)) {
+    k <- j - 1L
+    multiplier <- -radius_sq / (2 * (k + 1)) *
+      (2 * k + 1) / (2 * k + 3) *
+      (2 * k + 2) / (2 * k + 4) *
+      (k + 1.5) / (k + dimension / 2 + 1)
+    current <- current * multiplier
+    if (!is.finite(current)) stop("a generated term is not finite")
+
+    adjusted <- current - compensation
+    next_sum <- accumulated + adjusted
+    compensation <- (next_sum - accumulated) - adjusted
+    accumulated <- next_sum
+
+    if (abs(current) <= tol * max(1, abs(accumulated))) {
+      return(list(value = accumulated, terms = j + 1L))
+    }
+  }
+  warning("the iteration limit has been reached")
+  list(value = accumulated, terms = max_terms)
+}
+```
+
+递推计算减少了逐项调用阶乘与 Gamma 函数的开销。
+固定有限向量 $a$ 后，当 $k\to\infty$ 时，后项与前项的绝对值之比趋于 0，
+由比值判别法可知级数绝对收敛。不过，当 $\|a\|$ 很大时，交错项之间可能产生
+显著的相消误差，因此双精度下的累加结果并非对所有输入都能保持较高的相对精度。
+
+### （c）代入 $a=(1,2)^\mathsf T$ 求值
+
+取 $a=(1,2)^\mathsf T$，有 $d=2$ 及 $r^2=1^2+2^2=5$，利用上述程序求和。
+
+```{r ex13-3-evaluation}
+a_example <- c(1, 2)
+series_result <- sum_series(a_example)
+indices <- 0:8
+
+first_terms <- data.frame(
+  k = indices,
+  Term = vapply(indices, term_value, numeric(1), a = a_example)
+)
+knitr::kable(first_terms, digits = 9,
+             caption = "向量 a = (1, 2) 对应的前九项")
+
+series_result
+```
+
+所得级数值为
+
+$$
+\boxed{S(1,2)\approx 1.532163998862}.
+$$
+
+## 13.4 求 Student $t$ 分布尾概率曲线的交点
+
+定义
+
+$$
+S_{k-1}(a)=P\left(T_{k-1}>
+ a\sqrt{\frac{k-1}{k-a^2}}\right),
+\qquad
+S_k(a)=P\left(T_k>
+ a\sqrt{\frac{k}{k+1-a^2}}\right),
+$$
+
+这里 $T_\nu$ 表示自由度为 $\nu$ 的 Student $t$ 随机变量，参数满足 $0<a<\sqrt{k}$。
+两条曲线的交点等价于下式的根：
+
+$$
+D_k(a)=S_{k-1}(a)-S_k(a)=0.
+$$
+
+调用 `pt(q, df, lower.tail = FALSE)` 可直接求右尾概率。
+与 `1 - pt(q, df)` 相比，这样能减少小尾概率计算中的相消问题。
+题目将 $a=0$ 排除在区间之外，因此这里只求正的非零根。
+对所列各个 $k$，根都落在 $[1,1.9]$ 内，故以该区间调用 `uniroot`。
+
+```{r ex13-4-roots}
+t_cutoff <- function(a, df) {
+  a * sqrt(df / (df + 1 - a * a))
+}
+
+tail_gap <- function(a, k) {
+  dfs <- c(k - 1, k)
+  probabilities <- pt(t_cutoff(a, dfs), df = dfs,
+                      lower.tail = FALSE)
+  probabilities[1] - probabilities[2]
+}
+
+tail_root <- function(k) {
+  if (length(k) != 1L || !is.finite(k) ||
+      k < 4 || k != trunc(k)) {
+    stop("k should be an integer of at least 4")
+  }
+  uniroot(function(a) tail_gap(a, k),
+          lower = 1, upper = 1.9, tol = 1e-12)$root
+}
+
+df_values <- c(seq.int(4, 25), 100, 500, 1000)
+roots_pt <- vapply(df_values, tail_root, numeric(1))
+root_table <- data.frame(k = df_values, A_k = roots_pt)
+knitr::kable(root_table, digits = 6,
+             caption = "由 t 分布右尾概率求得的正交点")
+```
+
+```{r ex13-4-plot, fig.width=7, fig.height=4.2}
+plot(df_values, roots_pt, type = "b", pch = 19,
+     col = "steelblue", xlab = "Degrees of freedom k",
+     ylab = "A(k)", main = "Intersections of t-tail curves")
+abline(h = sqrt(3), col = "red", lty = 2)
+legend("bottomright", c("Computed root", "sqrt(3)"),
+       col = c("steelblue", "red"), lty = c(1, 2),
+       pch = c(19, NA), bty = "n")
+```
+
+部分结果为 $A(4)\approx1.492103$、$A(25)\approx1.687347$、
+$A(100)\approx1.720599$、$A(500)\approx1.729745$ 以及
+$A(1000)\approx1.730897$。表格与曲线显示，交点随 $k$ 增大而上升，
+数值逐步靠近 $\sqrt{3}\approx1.732051$。
+
+## 13.5 数值积分求根及与 13.4 的对照
+
+记
+
+$$
+c_\nu(a)=a\sqrt{\frac{\nu}{\nu+1-a^2}},
+$$
+
+使用这一记号，题设方程可整理成
+
+$$
+\begin{aligned}
+&\frac{2\Gamma(k/2)}{\sqrt{\pi(k-1)}\,\Gamma((k-1)/2)}
+\int_0^{c_{k-1}(a)}
+\left(1+\frac{u^2}{k-1}\right)^{-k/2}\,du\\
+={}&\frac{2\Gamma((k+1)/2)}{\sqrt{\pi k}\,\Gamma(k/2)}
+\int_0^{c_k(a)}
+\left(1+\frac{u^2}{k}\right)^{-(k+1)/2}\,du.
+\end{aligned}
+$$
+
+定义
+
+$$
+H_\nu(c)=\frac{2\Gamma((\nu+1)/2)}
+{\sqrt{\pi\nu}\,\Gamma(\nu/2)}
+\int_0^c \left(1+\frac{u^2}{\nu}\right)^{-(\nu+1)/2}\,du.
+$$
+
+利用 Student $t$ 密度关于原点的对称性，可以得到
+
+$$
+H_\nu(c)=2P(T_\nu\leq c)-1
+=1-2P(T_\nu>c).
+$$
+
+可见，$H_{k-1}(c_{k-1})=H_k(c_k)$ 与 13.4 的
+$S_{k-1}(a)=S_k(a)$ 描述的是同一条件，所以二者的理论解相同。
+
+为从积分表达式出发验证结果，以下用 `integrate` 直接积分。
+归一化系数通过 `lgamma` 在对数尺度下计算，被积函数则用 `log1p`
+处理对数项，以降低不必要的舍入损失。
+
+```{r ex13-5-integral}
+central_mass <- function(upper, df) {
+  log_factor <- log(2) + lgamma((df + 1) / 2) -
+    log(pi * df) / 2 - lgamma(df / 2)
+  kernel <- function(u) {
+    exp(-(df + 1) / 2 * log1p(u * u / df))
+  }
+  area <- integrate(kernel, lower = 0, upper = upper,
+                    rel.tol = 1e-12, abs.tol = 1e-12,
+                    subdivisions = 200L)$value
+  exp(log_factor) * area
+}
+
+integral_gap <- function(a, k) {
+  previous <- central_mass(t_cutoff(a, k - 1), k - 1)
+  present <- central_mass(t_cutoff(a, k), k)
+  previous - present
+}
+
+integral_root <- function(k) {
+  uniroot(function(a) integral_gap(a, k),
+          lower = 1, upper = 1.9, tol = 1e-9)$root
+}
+
+roots_quad <- vapply(df_values, integral_root, numeric(1))
+method_table <- data.frame(
+  k = df_values,
+  Tail_root = roots_pt,
+  Integral_root = roots_quad,
+  Abs_error = abs(roots_quad - roots_pt)
+)
+knitr::kable(method_table, digits = 8,
+             caption = "尾概率求根与直接积分求根的对照")
+
+max(method_table$Abs_error)
+```
+
+两组数值解相互吻合，这与方程的等价性一致。
+当 $k$ 较大时，两项积分越来越接近，其差值容易受到舍入误差的影响，
+所以积分法与 `pt` 法所得根在末尾若干位上可能存在偏差。
+综合计算代价与精度，求解时通常优先采用 `pt`；
+直接积分则适合用来独立核对该积分表达式。
+
+## 13.6 Cauchy 分布函数的推导与实现
+
+考虑题设的位置参数为 $\eta$、尺度参数为 $\theta$ 的 Cauchy 密度：
+
+$$
+f(x)=\frac{1}{\theta\pi\left[1+\left(\frac{x-\eta}{\theta}\right)^2\right]},
+\qquad x\in\mathbb R,\ \theta>0.
+$$
+
+作标准化变换 $z=(x-\eta)/\theta$，对密度积分可得
+
+$$
+F(x)=\int_{-\infty}^x f(u)\,du
+=\frac12+\frac1\pi\arctan\left(\frac{x-\eta}{\theta}\right).
+$$
+
+若 $z$ 为绝对值很大的负数，$\arctan(z)/\pi$ 接近 $-1/2$，
+直接与 $1/2$ 相加容易损失有效数字。
+利用反正切恒等式，可采用下列分段表达式改善尾部计算的稳定性：
+
+$$
+F(x)=
+\begin{cases}
+-\dfrac1\pi\arctan(1/z), & z<-1,\\[6pt]
+\dfrac12+\dfrac1\pi\arctan(z), & -1\leq z\leq1,\\[6pt]
+1-\dfrac1\pi\arctan(1/z), & z>1.
+\end{cases}
+$$
+
+按上述分段公式编写函数，并以 R 自带的 `pcauchy` 为参照检验。
+
+```{r ex13-6-functions}
+cauchy_cdf <- function(q, location = 0, scale = 1) {
+  if (length(location) != 1L || !is.finite(location) ||
+      length(scale) != 1L || !is.finite(scale) || scale <= 0) {
+    stop("use a finite location and a finite positive scale")
+  }
+
+  standardized <- (q - location) / scale
+  cdf <- rep(NA_real_, length(standardized))
+  low <- which(standardized < -1)
+  high <- which(standardized > 1)
+  center <- which(abs(standardized) <= 1)
+
+  cdf[low] <- -atan(1 / standardized[low]) / pi
+  cdf[high] <- 1 - atan(1 / standardized[high]) / pi
+  cdf[center] <- 0.5 + atan(standardized[center]) / pi
+  cdf
+}
+
+query <- c(-1e12, -100, -10, -2, -1, 0, 1, 2, 10, 100, 1e12)
+eta <- 2
+theta <- 3
+custom_cdf <- cauchy_cdf(query, location = eta, scale = theta)
+reference_cdf <- pcauchy(query, location = eta, scale = theta)
+
+cdf_check <- data.frame(
+  x = query,
+  Custom = custom_cdf,
+  R_pcauchy = reference_cdf,
+  Abs_error = abs(custom_cdf - reference_cdf)
+)
+knitr::kable(cdf_check, digits = 12,
+             caption = "分段公式与内置 pcauchy 的数值核对")
+
+max(cdf_check$Abs_error)
+```
+
+```{r ex13-6-plot, fig.width=7, fig.height=3.8}
+grid_x <- seq(-12, 16, length.out = 500)
+plot(grid_x, cauchy_cdf(grid_x, location = eta, scale = theta),
+     type = "l", col = "blue", lwd = 2,
+     xlab = "x", ylab = "F(x)",
+     main = "Cauchy CDF: piecewise formula and R")
+lines(grid_x, pcauchy(grid_x, location = eta, scale = theta),
+      col = "red", lty = 2, lwd = 2)
+legend("bottomright", c("Piecewise CDF", "R pcauchy"),
+       col = c("blue", "red"), lty = c(1, 2), lwd = 2, bty = "n")
+```
+
+表中差异仅处于浮点舍入的量级，图中的两条曲线也相互重合，说明该实现与 `pcauchy` 一致。
+对于极端尾部，尤其是左尾的小概率，分段反正切公式能减轻直接计算
+$1/2+\arctan(z)/\pi$ 所造成的有效数字损失。
+
+
+# 第九次 · 约束优化与下降方向
+
+
+
+
+## 习题 6　KKT 点与二阶条件
+
+### （1）列出 KKT 条件
+
+记 $x=(x_1,x_2)^\mathsf{T}$，并记三个约束的左端为
+$$
+g_1(x)=4-x_1-x_2,\qquad
+g_2(x)=x_2+7,\qquad
+g_3(x)=-(x_1-3)^2+x_2+1.
+$$
+
+对最小化问题采用 $g_i(x)\geq 0$ 的约束写法。拉格朗日函数为
+$$
+L(x,\lambda)=4x_1-3x_2-\sum_{i=1}^3\lambda_i g_i(x).
+$$
+
+原始可行性、对偶可行性和互补松弛条件为
+$$
+g_i(x)\geq0,\quad \lambda_i\geq0,\quad
+\lambda_i g_i(x)=0,\qquad i=1,2,3.
+$$
+
+驻点条件 $\nabla_x L=0$ 的两个分量为
+$$
+4+\lambda_1+2\lambda_3(x_1-3)=0,\qquad
+-3+\lambda_1-\lambda_2-\lambda_3=0.
+$$
+
+### （2）求出所有 KKT 点
+
+由第二个驻点条件，$\lambda_1=3+\lambda_2+\lambda_3>0$，因此
+$g_1=0$，即 $x_2=4-x_1$。代入 $g_3\geq0$，得到
+$$
+g_3=5-x_1-(x_1-3)^2=(x_1-1)(4-x_1)\geq0,
+$$
+所以 $x_1\in[1,4]$。于是 $x_2\in[0,3]$，$g_2>0$，从而 $\lambda_2=0$。
+第一个驻点条件又要求 $\lambda_3>0$，否则左端为 $4+\lambda_1>0$。
+因此 $g_3=0$，只需检查 $x_1=1$ 和 $x_1=4$。
+
+- 当 $x_1=1$ 时，$x_2=3$，由 $7-3\lambda_3=0$ 得 $\lambda_3=7/3$，$\lambda_1=16/3$。该解满足全部 KKT 条件。
+- 当 $x_1=4$ 时，$x_2=0$，由 $7+3\lambda_3=0$ 得 $\lambda_3=-7/3$，违反对偶可行性。
+
+因此唯一的 KKT 点为
+$$
+(x_1^*,x_2^*)=(1,3),\qquad
+\lambda^*=(16/3,\ 0,\ 7/3)^\mathsf{T}.
+$$
+
+### （3）应用二阶充分条件
+
+在 $x^*$ 处，活跃约束为 $g_1$ 和 $g_3$，其梯度分别为
+$(-1,-1)^\mathsf{T}$ 和 $(4,1)^\mathsf{T}$，线性无关。
+由于两个活跃约束的乘子均严格为正，临界方向 $d$ 必须满足
+$$
+-d_1-d_2=0,\qquad 4d_1+d_2=0.
+$$
+
+这组方程只有零解，故临界锥为 $\{0\}$。拉格朗日函数的 Hessian 为
+$$
+\nabla_{xx}^{2}L(x^*,\lambda^*)=
+\begin{pmatrix}14/3&0\\0&0\end{pmatrix}.
+$$
+
+二阶充分条件要求该 Hessian 的二次型在每个非零临界方向上严格为正。这里不存在非零临界方向，故条件成立，$(1,3)$ 是严格局部最小点。
+
+还可以直接确认全局最优性。对任意可行点，有
+$(x_1-3)^2-1\leq x_2\leq4-x_1$，因此 $1\leq x_1\leq4$。于是
+$$
+f(x_1,x_2)=4x_1-3x_2\geq 7x_1-12\geq -5.
+$$
+等号要求 $x_1=1$ 且 $x_2=3$，故该点也是唯一全局最小点，最小值为 $-5$。
+
+## 习题 5　二次多项式的最小值点
+
+### （1）由两处导数求曲率
+
+由 $\varphi'(x)=\beta_1+2\beta_2 x$，两式相减得到
+$$
+y_2'-y_1'=2\beta_2(x_2-x_1),\qquad
+\beta_2=\frac{y_2'-y_1'}{2(x_2-x_1)}>0.
+$$
+因此 $y_2'-y_1'\ne0$，且
+$$
+\varphi'(x)=y_1'+\frac{y_2'-y_1'}{x_2-x_1}(x-x_1).
+$$
+
+### （2）令导数为零
+
+由于 $\varphi''(x)=2\beta_2>0$，令上式等于零可得唯一全局最小值点
+$$
+x^*=x_1-\frac{(x_2-x_1)y_1'}{y_2'-y_1'}.
+$$
+
+已知的函数值 $y_1$ 决定曲线的竖直位置。若还要求最小值，由
+$\varphi(x)=y_1+y_1'(x-x_1)+\beta_2(x-x_1)^2$ 可得
+$$
+\varphi(x^*)=y_1-\frac{(y_1')^2}{4\beta_2}
+=y_1-\frac{(x_2-x_1)(y_1')^2}{2(y_2'-y_1')}.
+$$
+
+## 习题 4　最速下降法相邻方向的正交性
+
+### （1）写出精确线搜索
+
+记 $g^{(t)}=\nabla f(x^{(t)})$，则最速下降方向是 $-g^{(t)}$。
+在精确线搜索下，令
+$$
+\psi_t(\alpha)=f(x^{(t)}-\alpha g^{(t)}),\qquad
+\alpha_t\in\operatorname*{arg\,min}_{\alpha\geq0}\psi_t(\alpha),
+\qquad x^{(t+1)}=x^{(t)}-\alpha_t g^{(t)}.
+$$
+
+若 $g^{(t)}=0$，算法已到达驻点。否则
+$\psi_t'(0)=-\lVert g^{(t)}\rVert^2<0$，因此当线搜索的最小值能取到时，
+最优步长 $\alpha_t>0$，是搜索区间的内点。
+
+### （2）对步长求导
+
+由链式法则及一阶最优条件，
+$$
+0=\psi_t'(\alpha_t)
+=-\nabla f(x^{(t+1)})^\mathsf{T}g^{(t)}
+=-(g^{(t+1)})^\mathsf{T}g^{(t)}.
+$$
+因此两个相邻梯度的内积为零，对应的两个负梯度方向也正交。
+
+
+# 第十次 · 用 Rcpp 实现 Gibbs 抽样
+
+
+
+
+
+
+## 目标分布与抽样函数
+
+教材第 334 页的习题 11.10 给出的联合分布可写成
+$$
+f(x,y)=\binom{n}{x}y^x(1-y)^{n-x}
+       \frac{y^{a-1}(1-y)^{b-1}}{B(a,b)},
+\quad x=0,\ldots,n,\quad 0<y<1.
+$$
+因此，给定初值 $Y_0=y_0$，第 $t$ 轮依次抽取
+$$
+X_t\mid Y_{t-1}\sim\operatorname{Binomial}(n,Y_{t-1}),\qquad
+Y_t\mid X_t\sim\operatorname{Beta}(X_t+a,n-X_t+b).
+$$
+这两个条件更新都保持目标分布不变。两种实现均预分配结果矩阵，每行记录一轮更新后的 $(X_t,Y_t)$。本报告按相同更新顺序重写纯 R 对照函数。
+
+```cpp
+#include <Rcpp.h>
+
+// [[Rcpp::export]]
+Rcpp::NumericMatrix gibbs_cpp(int steps, int n, double a, double b,
+                             double y0) {
+  if (steps < 1 || n < 0 || !R_FINITE(a+b) || a <= 0 || b <= 0 || !(y0 >= 0 && y0 <= 1))
+    Rcpp::stop("Invalid Gibbs arguments");
+  Rcpp::NumericMatrix chain(steps, 2);
+  double y = y0;
+  for (int t = 0; t < steps; ++t) {
+    const double x = R::rbinom(n, y);
+    y = R::rbeta(x + a, n - x + b);
+    chain(t, 0) = x;
+    chain(t, 1) = y;
+  }
+  return chain;
+}
+```
+
+```{r gibbs-r}
+gibbs_r <- function(steps, n, a, b, y0) {
+  chain <- matrix(0, nrow = steps, ncol = 2L)
+  y <- y0
+  for (t in seq_len(steps)) {
+    x <- rbinom(1L, size = n, prob = y)
+    y <- rbeta(1L, shape1 = x + a, shape2 = n - x + b)
+    chain[t, 1L] <- x
+    chain[t, 2L] <- y
+  }
+  chain
+}
+```
+
+
+
+## 输出结果比较
+
+取 $n=20$、$a=2$、$b=3$、$y_0=0.5$，运行 20,000 轮并舍弃前 1,000 轮。
+先在相同种子下比较前 2,000 轮的两列输出，再用不同的种子生成两条链绘制 Q-Q 图。
+
+```{r simulate}
+n <- 20L; a <- 2; b <- 3; y0 <- 0.5
+steps <- 20000L; burn <- 1000L
+keep <- seq.int(burn + 1L, steps)
+
+set.seed(11010L, kind = "Mersenne-Twister")
+reference <- gibbs_r(2000L, n, a, b, y0)
+set.seed(11010L)
+same_chain <- identical(reference, gibbs_cpp(2000L, n, a, b, y0))
+stopifnot(same_chain)
+
+set.seed(11011L)
+draw_r <- gibbs_r(steps, n, a, b, y0)[keep, , drop = FALSE]
+set.seed(11012L)
+draw_cpp <- gibbs_cpp(steps, n, a, b, y0)[keep, , drop = FALSE]
+```
+
+```{r qq-plot, fig.width=6.65, fig.height=2.45, out.width="94%"}
+par(mfrow = c(1, 2), mar = c(4.0, 4.1, 1.65, 0.65), mgp = c(2.4, 0.7, 0))
+for (j in 1:2) {
+  limits <- if (j == 1L) c(0, n) else c(0, 1)
+  qqplot(draw_r[, j], draw_cpp[, j], xlim = limits, ylim = limits,
+         xlab = "R quantiles", ylab = "Rcpp quantiles",
+         main = c("X: discrete", "Y: continuous")[j],
+         pch = 16, cex = 0.45, col = "#286883")
+  abline(0, 1, col = "#AD542A", lty = 2, lwd = 1.5)
+}
+```
+
+同种子下，两种实现的 2,000 对输出逐项完全一致。不同种子下，两张 Q-Q 图的点大体沿 $y=x$ 排列，说明两种实现产生的边际分布接近。$X$ 只取整数，重复分位数在图中叠在一起，并可形成阶梯。
+
+```{r marginal-summary, echo=FALSE}
+moments <- function(draws) c(mean(draws[, 1]), var(draws[, 1]),
+                              mean(draws[, 2]), var(draws[, 2]))
+s <- a + b
+theory <- c(n * a / s, n * a * b * (n + s) / (s^2 * (s + 1)),
+            a / s, a * b / (s^2 * (s + 1)))
+moment_table <- rbind(theory, moments(draw_r), moments(draw_cpp))
+knitr::kable(
+  data.frame("来源" = c("理论", "R", "Rcpp"), moment_table, check.names = FALSE),
+  col.names = c("来源", "X 均值", "X 方差", "Y 均值", "Y 方差"),
+  digits = 4, row.names = FALSE
+)
+```
+
+由 $Y\sim\operatorname{Beta}(a,b)$ 和 $X\mid Y\sim\operatorname{Binomial}(n,Y)$，
+可用全期望与全方差公式计算表中的理论值。两条链的样本均值、方差与对应理论值接近。
+
+
+
+## 计算时间与讨论
+
+两种函数使用相同的模型参数和链长。Rcpp 编译、首次调用、绘图和结果汇总均在计时之外。
+`microbenchmark` 随机安排调用顺序，每种实现计时 100 次。表中给出以毫秒为单位的中位数及四分位数。
+
+```{r benchmark, warning=FALSE}
+invisible(gibbs_r(steps, n, a, b, y0))
+invisible(gibbs_cpp(steps, n, a, b, y0))
+
+set.seed(11013L)
+timing <- microbenchmark::microbenchmark(
+  R = gibbs_r(steps, n, a, b, y0),
+  Rcpp = gibbs_cpp(steps, n, a, b, y0),
+  times = 100L, unit = "ms", control = list(order = "random")
+)
+timing_stats <- summary(timing, unit = "ms")
+median_ms <- setNames(timing_stats$median, timing_stats$expr)
+speedup <- unname(median_ms["R"] / median_ms["Rcpp"])
+```
+
+```{r timing-table, echo=FALSE}
+knitr::kable(
+  timing_stats[, c("expr", "lq", "median", "uq", "neval")],
+  col.names = c("实现", "第 25 百分位", "中位数", "第 75 百分位", "次数"),
+  digits = 3, row.names = FALSE
+)
+```
+
+在本次运行环境（`r R.version.string`，`r Sys.info()[["machine"]]`）中，
+纯 R 与 Rcpp 单次生成 20,000 轮的耗时中位数分别为
+`r sprintf("%.2f", median_ms[["R"]])` ms 和
+`r sprintf("%.2f", median_ms[["Rcpp"]])` ms，
+按两者之比计算，加速倍数为 `r sprintf("%.2f", speedup)`。
+两种实现调用同一套底层随机数生成例程。Rcpp 将逐轮控制和结果写入移至 C++，
+减少了 R 层逐轮调用、长度为 1 的结果向量分配以及矩阵赋值的开销。
+加速幅度会随链长、参数和运行环境变化。
+表中以毫秒报告。
+
+同种子逐项检查验证了本次参数下两种实现的更新顺序和随机数调用一致。
+Q-Q 图和矩比较检查的是边际分布。Gibbs 链仍有序列相关性，因此这些图和统计量
+只能作为输出一致性的证据。若要评估收敛或蒙特卡洛精度，应结合多条链和有效样本量。
+
+**参考教材**　Maria L. Rizzo. *Statistical Computing with R*, 2nd ed.,
+Chapman & Hall/CRC, 2019, Exercise 11.10, p. 334.
+
+
