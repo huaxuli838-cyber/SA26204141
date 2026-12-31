@@ -1,0 +1,8 @@
+useDynLib(SA26204141, .registration=TRUE)
+importFrom(Rcpp,evalCpp)
+import(stats)
+export(youden_empirical)
+export(youden_drm)
+export(ordered_path_cpp)
+export(gibbs_cpp)
+importFrom(utils,head,tail)

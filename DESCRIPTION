@@ -1,0 +1,15 @@
+Package: SA26204141
+Type: Package
+Title: Ordered Youden Indices under a Shared Density Ratio Model
+Version: 1.0.0
+Authors@R: person("Huaxu", "Li", email = "lhx666@mail.ustc.edu.cn", role = c("aut", "cre"))
+Description: Estimates ordered multi-category Youden indices and cutpoints by
+    empirical optimization and profiled Box-Cox density ratios. Includes a
+    compiled path optimizer, joint uncertainty estimates for regular fits
+    and worked statistical computing exercises.
+License: GPL-3
+Encoding: UTF-8
+Imports: Rcpp, stats, utils
+LinkingTo: Rcpp
+Suggests: knitr, rmarkdown, microbenchmark, datasets, graphics, grDevices
+VignetteBuilder: knitr
